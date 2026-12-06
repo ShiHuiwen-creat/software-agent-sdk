@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 from pathlib import Path
 
@@ -210,3 +211,79 @@ def test_strict_fetch_does_not_cache_git_remote_credentials(tmp_path: Path):
         for path in pinned_root.rglob("*")
         if path.is_file()
     )
+
+
+@pytest.mark.parametrize(
+    ("stderr", "code", "status_code"),
+    [
+        ("Error in the HTTP2 framing layer", "source_unavailable", 502),
+        ("RPC failed", "source_unavailable", 502),
+        ("early EOF", "source_unavailable", 502),
+        ("the remote end hung up unexpectedly", "source_unavailable", 502),
+        ("The requested URL returned error: 502", "source_unavailable", 502),
+        ("couldn't find remote ref", "ref_not_found", 422),
+        ("not our ref", "ref_not_found", 422),
+        ("unadvertised object", "ref_not_found", 422),
+        ("authentication failed", "auth_failed", 422),
+        ("url rejected", "invalid_source", 422),
+    ],
+)
+def test_preflight_classifies_pinned_fetch_failure(
+    stderr: str, code: str, status_code: int, monkeypatch: pytest.MonkeyPatch
+):
+    secret = "test-plugin-credential"
+    source = "https://x-access-token:${TOKEN}@example.com/plugins.git"
+    run_git = subprocess.run
+
+    def fail_fetch(cmd, **kwargs):
+        if cmd[-5:] == ["fetch", "--depth", "1", "origin", "main"]:
+            remote = source.replace("${TOKEN}", secret)
+            return subprocess.CompletedProcess(
+                cmd, 128, stdout="", stderr=f"fatal: {remote}: {stderr}"
+            )
+        return run_git(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_fetch)
+
+    with pytest.raises(PluginSourceError) as exc_info:
+        with preflight_plugin(source=source, ref="main", secrets={"TOKEN": secret}):
+            pytest.fail("the failed checkout should never be yielded")
+
+    assert exc_info.value.code == code
+    assert exc_info.value.status_code == status_code
+    assert secret not in exc_info.value.message
+
+
+def test_preflight_pinned_fetch_timeout_remains_retryable(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    run_git = subprocess.run
+
+    def timeout_fetch(cmd, **kwargs):
+        if cmd[-5:] == ["fetch", "--depth", "1", "origin", "main"]:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return run_git(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", timeout_fetch)
+
+    with pytest.raises(PluginSourceError) as exc_info:
+        with preflight_plugin(source="https://example.com/plugins.git", ref="main"):
+            pytest.fail("the failed checkout should never be yielded")
+
+    assert exc_info.value.code == "timeout"
+    assert exc_info.value.status_code == 504
+
+
+def test_preflight_pinned_fetch_to_unreachable_source_is_retryable():
+    # Reserve a port without listening so Git encounters a real refusal.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        with pytest.raises(PluginSourceError) as exc_info:
+            with preflight_plugin(
+                source=f"http://127.0.0.1:{port}/plugins.git", ref="main", timeout=5
+            ):
+                pytest.fail("the unreachable checkout should never be yielded")
+
+    assert exc_info.value.code == "source_unavailable"
+    assert exc_info.value.status_code == 502

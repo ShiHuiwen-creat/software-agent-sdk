@@ -331,20 +331,15 @@ def _fetch_git_checkout(
         ["remote", "add", "origin", url], repo_dir, timeout, allow_file, secret_values
     )
 
-    fetch_ref = ref or "HEAD"
-    try:
-        _run_git(
-            ["fetch", "--depth", "1", "origin", fetch_ref],
-            repo_dir,
-            timeout,
-            allow_file,
-            secret_values,
-            default_code="ref_not_found" if ref else "source_unavailable",
-        )
-    except PluginSourceError as exc:
-        if exc.code == "source_unavailable":
-            raise
-        raise
+    # Only a recognized missing-ref error is permanent. Other fetch failures
+    # may be transient even when the requested source is pinned to a ref.
+    _run_git(
+        ["fetch", "--depth", "1", "origin", ref or "HEAD"],
+        repo_dir,
+        timeout,
+        allow_file,
+        secret_values,
+    )
 
     resolved_ref = _run_git(
         ["rev-parse", "FETCH_HEAD^{commit}"],
